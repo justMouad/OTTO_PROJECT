@@ -1,48 +1,109 @@
-# OTTO – Multi-Objective Recommender System (Kaggle)
+# OTTO — Multi-Objective Session-Based Recommendation System
 
-Predict, for each test session, the next **click** (20 aids), and the **carts** / **orders** (20 aids each).
-Score = 0.10·R@20(clicks) + 0.30·R@20(carts) + 0.60·R@20(orders).
+A two-stage recommendation architecture designed for the **OTTO – Multi-Objective Recommender System** Kaggle competition.
 
-## Approach (2 stages)
-1. **Candidates** – three co-visitation matrices (`click`, `buy`, `c2b`) + the session's own items
-   (weighted by event type and recency) -> top 150 candidates per session. Alone, with hand-tuned weights, this is the baseline.
-2. **Ranker** – one LightGBM LambdaRank model per target (clicks/carts/orders) using co-visit scores,
-   item popularity / cart & order rates, session stats and session-item interactions.
+The project combines large-scale item-to-item collaborative filtering, session-based candidate generation, and gradient-boosted learning-to-rank models to predict users' next interactions across three behavioral objectives: clicks, carts, and orders.
 
-## Setup
-```
-pip install -r requirements.txt
-# download the data (needs your Kaggle API token + accepting the rules):
-kaggle competitions download -c otto-recommender-system -p data/raw && unzip data/raw/*.zip -d data/raw
-```
-Needs roughly 32–64 GB RAM for the full data. Lower `--chunk` (covisit) if you run out of memory.
+<p align="center">
+  <a href="https://www.kaggle.com/competitions/otto-recommender-system">
+    <img src="https://img.shields.io/badge/Kaggle-OTTO%20Challenge-20BEFF?style=for-the-badge&logo=kaggle" />
+  </a>
+  <img src="https://img.shields.io/badge/Framework-LightGBM-green?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Approach-Two--Stage%20Recommendation-purple?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Task-Learning%20to%20Rank-orange?style=for-the-badge" />
+</p>
 
-## Run
-```
-python run.py prepare  --train data/raw/train.jsonl --test data/raw/test.jsonl --out data/parquet
-python run.py split                                   # last 7 days of train -> local validation
-python run.py covisit  --events data/val/fit.parquet --out artifacts/val
-python run.py evaluate                                # baseline local score
-python run.py train                                   # LightGBM rankers -> models/
-python run.py evaluate --models models                # ranker local score
+---
 
-# final: matrices from train + test, then predict test
-python run.py covisit  --events data/parquet/train data/parquet/test --out artifacts/full
-python run.py submit   --models models --out submission.csv
-kaggle competitions submit -c otto-recommender-system -f submission.csv -m "covisit + lgbm"
-```
-(`submit` without `--models` writes the heuristic baseline.)
+## 1. Problem Overview
 
-## Smoke test without the real data
-```
-python tests/make_toy_data.py data/raw_toy   # then run the same commands on the toy paths
-```
+The OTTO competition focuses on predicting the next user interactions within e-commerce sessions.
 
-## Ideas to climb the leaderboard
-More matrices (different windows/weights), item2vec/word2vec & ALS/BPR candidates, more neighbours per item,
-more ranker training sessions (`--max-sessions`), item-item features such as seed-to-candidate similarity,
-tuned LightGBM params, blending/ensembling.
+Given a sequence of historical events from a session, the objective is to recommend the most relevant items for three different interaction types:
 
-## Caveats
-- Hyper-parameters (weights, windows, `MAX_EV`, `N_CAND`) are sensible starting points, not tuned on the real data.
-- The ranker's toy score is measured on the same sessions it trained on, so only trust local scores from a proper held-out split.
+- **Clicks:** Items the user is likely to interact with.
+- **Carts:** Items the user is likely to add to their shopping cart.
+- **Orders:** Items the user is likely to purchase.
+
+For every test session, the system must generate three independent recommendation lists, each containing up to 20 item identifiers.
+
+### Evaluation Metric
+
+The competition uses a weighted Recall@20 metric:
+
+\[
+Score =
+0.10 \times R@20_{clicks}
++
+0.30 \times R@20_{carts}
++
+0.60 \times R@20_{orders}
+\]
+
+The weighting reflects the importance of different user actions:
+
+| Target | Weight | Objective |
+|---|---:|---|
+| Clicks | 0.10 | Predict browsing interest. |
+| Carts | 0.30 | Predict purchase consideration. |
+| Orders | 0.60 | Predict purchase intent. |
+
+Consequently, predicting purchase behavior has a substantially greater impact on the final competition score than predicting clicks.
+
+---
+
+## 2. Solution Architecture
+
+The proposed solution follows a **two-stage recommendation architecture**.
+
+Instead of scoring every possible item for every session, the system first generates a limited set of relevant candidates and then uses machine learning to rank them.
+
+This separates the recommendation problem into two complementary components:
+
+1. **Candidate Generation:** Retrieve potentially relevant items using collaborative filtering and session information.
+2. **Candidate Ranking:** Estimate the relevance of each candidate using LightGBM learning-to-rank models.
+
+### Overall Pipeline
+
+```text
+                 OTTO Dataset
+                       |
+                       v
+              Data Preparation
+                       |
+                       v
+             Session Event Sequences
+                       |
+                       v
+              Candidate Generation
+                       |
+          +------------+-------------+
+          |            |             |
+          v            v             v
+       Click         Buy            C2B
+      Matrix       Matrix          Matrix
+          |            |             |
+          +------------+-------------+
+                       |
+                       v
+              Session-Based Candidates
+                       |
+                       v
+              Top 150 Candidates
+                       |
+                       v
+              Feature Engineering
+                       |
+          +------------+-------------+
+          |            |             |
+          v            v             v
+       Click         Cart          Order
+      Ranker        Ranker         Ranker
+          |            |             |
+          +------------+-------------+
+                       |
+                       v
+              Top 20 Recommendations
+                       |
+                       v
+                 Submission.csv
